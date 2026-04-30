@@ -1,0 +1,445 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""
+Print a Cortex Code conversation session as an ASCII timeline.
+
+Usage:
+    uv run visualize_session.py                       # latest session
+    uv run visualize_session.py --list                # list sessions
+    uv run visualize_session.py --session 96c2b935    # by UUID prefix or path
+    uv run visualize_session.py --last 20             # last 20 turns only
+    uv run visualize_session.py --output out.txt      # write to file
+    uv run visualize_session.py --no-color            # force plain text
+"""
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+CONVERSATIONS_DIR = Path.home() / ".snowflake" / "cortex" / "conversations"
+
+# ─── DATA STRUCTURES ─────────────────────────────────────────────────────────
+
+@dataclass
+class ToolCall:
+    tool_use_id: str
+    name: str
+    input: dict
+    result_text: str = ""
+
+    def label(self) -> str:
+        name = self.name
+        inp = self.input
+        if name == "sql_execute":
+            desc = inp.get("description", "")
+            if desc:
+                return f"SQL: {desc[:100]}"
+            sql = inp.get("sql", "")
+            return f"SQL: {sql[:100]}"
+        elif name == "bash":
+            desc = inp.get("description", "")
+            if desc:
+                return f"bash: {desc[:100]}"
+            cmd = inp.get("command", "")
+            return f"bash: {cmd[:100]}"
+        elif name == "write":
+            path = inp.get("file_path", "")
+            return f"write: {Path(path).name}"
+        elif name == "edit":
+            path = inp.get("file_path", "")
+            return f"edit: {Path(path).name}"
+        elif name == "read":
+            path = inp.get("file_path", "")
+            return f"read: {Path(path).name}"
+        elif name == "skill":
+            return f"skill: {inp.get('command', '')}"
+        elif name == "grep":
+            return f"grep: {inp.get('pattern', '')[:40]}"
+        elif name == "glob":
+            return f"glob: {inp.get('pattern', '')[:40]}"
+        elif name in ("exit_plan_mode", "enter_plan_mode"):
+            return name.replace("_", " ")
+        else:
+            keys = list(inp.keys())
+            return f"{name}({', '.join(keys[:2])})" if keys else name
+
+    def detail(self) -> Optional[str]:
+        """Return a secondary detail line, or None if the label already covers it."""
+        name = self.name
+        inp = self.input
+        if name == "sql_execute":
+            desc = inp.get("description", "")
+            sql = inp.get("sql", "").strip().replace("\n", " ")
+            # Only show SQL detail if we used the description as the label
+            if desc and sql:
+                return sql[:105] + ("…" if len(sql) > 105 else "")
+        elif name == "bash":
+            desc = inp.get("description", "")
+            cmd = inp.get("command", "").strip().replace("\n", " ")
+            if desc and cmd:
+                return cmd[:105] + ("…" if len(cmd) > 105 else "")
+        elif name in ("write", "edit", "read"):
+            return inp.get("file_path", "") or None
+        elif name == "grep":
+            path = inp.get("path", inp.get("glob", ""))
+            pattern = inp.get("pattern", "")
+            if path:
+                return f"/{Path(path).name}  pattern: {pattern[:60]}"
+            return f"pattern: {pattern[:80]}" if pattern else None
+        elif name == "glob":
+            path = inp.get("path", "")
+            if path:
+                return f"in {path}"
+        return None
+
+    def node_type(self) -> str:
+        name = self.name
+        if name == "sql_execute":
+            sql = self.input.get("sql", "").strip()
+            first_word = sql.split()[0].upper() if sql.split() else ""
+            if first_word in ("CREATE", "INSERT", "ALTER", "DROP", "UPDATE",
+                              "DELETE", "MERGE", "TRUNCATE", "COPY"):
+                return "sql_ddl"
+            return "sql_query"
+        elif name == "write":
+            return "file_write"
+        elif name == "edit":
+            return "file_edit"
+        elif name in ("read", "grep", "glob"):
+            return "file_read"
+        elif name == "bash":
+            return "bash"
+        elif name == "skill":
+            return "skill"
+        elif name in ("exit_plan_mode", "enter_plan_mode"):
+            return "planning"
+        else:
+            return "other_tool"
+
+    def created_objects(self) -> list[tuple[str, str]]:
+        """Return (label, obj_type) pairs for objects this call creates/modifies."""
+        objs = []
+        name = self.name
+        inp = self.input
+        if name in ("write", "edit"):
+            path = inp.get("file_path", "")
+            if path:
+                objs.append((Path(path).name, "file"))
+        elif name == "sql_execute":
+            sql = inp.get("sql", "").strip()
+            m = re.search(
+                r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?"
+                r"(TABLE|VIEW|SCHEMA|DATABASE|STAGE|PIPE|TASK|STREAM|PROCEDURE|FUNCTION)\s+"
+                r"([\w.\"]+)",
+                sql, re.IGNORECASE,
+            )
+            if m:
+                obj_type = m.group(1).lower()
+                obj_name = m.group(2).strip('"')
+                short = obj_name.split(".")[-1]
+                objs.append((short, obj_type))
+        return objs
+
+
+@dataclass
+class Turn:
+    index: int
+    timestamp: Optional[datetime]
+    user_text: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
+
+    def short_label(self, width: int = 80) -> str:
+        text = self.user_text.replace("\n", " ").strip()
+        if not text:
+            return "agent step"
+        if len(text) > width:
+            text = text[:width - 1] + "…"
+        return text
+
+
+# ─── PARSER ──────────────────────────────────────────────────────────────────
+
+def parse_session(path: Path, last_n: Optional[int] = None) -> list[Turn]:
+    with open(path) as f:
+        messages = [json.loads(line) for line in f if line.strip()]
+
+    turns: list[Turn] = []
+    pending_tool_calls: dict[str, ToolCall] = {}
+
+    for i, msg in enumerate(messages):
+        role = msg.get("role", "")
+        if role != "user":
+            continue
+
+        text_blocks = []
+        result_map: dict[str, str] = {}
+
+        for block in msg.get("content", []):
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type", "")
+
+            if btype == "text":
+                text = block.get("text", "")
+                stripped = text.strip()
+                if (not stripped.startswith("<system-reminder>")
+                        and not stripped.startswith("<guardrail")):
+                    text_blocks.append(stripped)
+
+            elif btype == "tool_result":
+                inner = block.get("tool_result", block)
+                tid = inner.get("tool_use_id", "")
+                content = inner.get("content", [])
+                result_text = ""
+                if isinstance(content, list):
+                    for c in content:
+                        if isinstance(c, dict) and c.get("type") == "text":
+                            result_text += c.get("text", "")
+                elif isinstance(content, str):
+                    result_text = content
+                result_map[tid] = result_text[:400]
+
+        for tid, result in result_map.items():
+            if tid in pending_tool_calls:
+                pending_tool_calls[tid].result_text = result
+
+        ts_str = msg.get("user_sent_time", "")
+        ts: Optional[datetime] = None
+        if ts_str:
+            try:
+                ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            except ValueError:
+                pass
+
+        user_text = " ".join(text_blocks).strip()
+
+        tool_calls: list[ToolCall] = []
+        if i + 1 < len(messages) and messages[i + 1].get("role") == "assistant":
+            asst = messages[i + 1]
+            for block in asst.get("content", []):
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
+                    inner = block.get("tool_use", block)
+                    tc = ToolCall(
+                        tool_use_id=inner.get("tool_use_id", ""),
+                        name=inner.get("name", ""),
+                        input=inner.get("input", {}),
+                    )
+                    tool_calls.append(tc)
+                    pending_tool_calls[tc.tool_use_id] = tc
+
+        turns.append(Turn(
+            index=len(turns),
+            timestamp=ts,
+            user_text=user_text,
+            tool_calls=tool_calls,
+        ))
+
+    if last_n is not None:
+        turns = turns[-last_n:]
+        for j, t in enumerate(turns):
+            t.index = j
+
+    return turns
+
+
+# ─── ASCII RENDERER ──────────────────────────────────────────────────────────
+
+# 4-char type tags + ANSI color codes
+TYPE_TAGS: dict[str, tuple[str, str]] = {
+    #  node_type       tag    ANSI fg
+    "sql_query":  ("sql ", "\033[32m"),   # green
+    "sql_ddl":    ("DDL ", "\033[33m"),   # yellow/orange
+    "bash":       ("bash", "\033[35m"),   # magenta
+    "file_write": ("writ", "\033[31m"),   # red
+    "file_edit":  ("edit", "\033[31m"),   # red
+    "file_read":  ("read", "\033[37m"),   # light gray
+    "skill":      ("skil", "\033[36m"),   # cyan
+    "planning":   ("plan", "\033[34m"),   # blue
+    "other_tool": ("tool", "\033[90m"),   # dark gray
+}
+
+_RESET  = "\033[0m"
+_BOLD   = "\033[1m"
+_DIM    = "\033[2m"
+_CYAN   = "\033[36m"
+_YELLOW = "\033[33m"
+_BLUE   = "\033[34m"
+_GRAY   = "\033[90m"
+
+
+def _c(text: str, code: str, use_color: bool) -> str:
+    """Wrap text in an ANSI code if color is enabled."""
+    return f"{code}{text}{_RESET}" if use_color else text
+
+
+def _tag(tc: ToolCall, use_color: bool) -> str:
+    """Render the fixed-width [xxxx] type tag for a tool call."""
+    ntype = tc.node_type()
+    tag_text, ansi = TYPE_TAGS.get(ntype, ("tool", "\033[90m"))
+    inner = f" {tag_text} "
+    if use_color:
+        return f"[{ansi}{tag_text}{_RESET}]"
+    return f"[{tag_text}]"
+
+
+def print_session(
+    turns: list[Turn],
+    session_path: Path,
+    *,
+    color: bool = True,
+    out=None,
+) -> None:
+    if out is None:
+        out = sys.stdout
+
+    total_tools = sum(len(t.tool_calls) for t in turns)
+    sid = session_path.name.replace(".history.jsonl", "")
+
+    # Header
+    div = "═" * 64
+    print(_c(div, _BOLD, color), file=out)
+    session_label = f"Session {sid[:8]}  ·  {len(turns)} turns  ·  {total_tools} tool calls"
+    print(_c(session_label, _BOLD + _CYAN, color), file=out)
+    print(_c(div, _BOLD, color), file=out)
+
+    for turn in turns:
+        print(file=out)
+
+        # Turn header line
+        ts = turn.timestamp.strftime("%H:%M") if turn.timestamp else f"#{turn.index}"
+        label = turn.short_label(width=70)
+        is_agent = not turn.user_text.strip()
+        if is_agent:
+            turn_header = f"   · #{turn.index + 1} · {ts} · {label}"
+            print(_c(turn_header, _DIM + _GRAY, color), file=out)
+        else:
+            turn_header = f" ▶ #{turn.index + 1} · {ts} · \"{label}\""
+            print(_c(turn_header, _BOLD, color), file=out)
+
+        if not turn.tool_calls:
+            print(_c("    (no tool calls)", _DIM + _GRAY, color), file=out)
+            continue
+
+        # Tool call tree
+        print(_c("    │", _GRAY, color), file=out)
+
+        for k, tc in enumerate(turn.tool_calls):
+            is_last = (k == len(turn.tool_calls) - 1)
+            objects = tc.created_objects()
+
+            tag = _tag(tc, color)
+            lbl = tc.label()
+            # Truncate the plain-text portion so the full line stays ≤110 chars.
+            # Prefix "    ↓ [xxxx] " is 13 chars; leave 97 for the label.
+            if len(lbl) > 97:
+                lbl = lbl[:96] + "…"
+            connector = _c("    ↓ ", _GRAY, color)
+            print(f"{connector}{tag} {lbl}", file=out)
+
+            detail = tc.detail()
+            if detail:
+                detail_line = f"          {_c('›', _GRAY, color)} {_c(detail, _DIM, color)}"
+                print(detail_line, file=out)
+
+            for m, (obj_name, obj_type) in enumerate(objects):
+                obj_icon = "✦"
+                obj_line = f"          └─ {obj_icon} {obj_name}"
+                print(_c(obj_line, _YELLOW, color), file=out)
+
+    print(file=out)
+    print(_c(div, _BOLD, color), file=out)
+
+
+# ─── SESSION DISCOVERY ───────────────────────────────────────────────────────
+
+def list_sessions() -> list[Path]:
+    if not CONVERSATIONS_DIR.exists():
+        return []
+    files = sorted(
+        CONVERSATIONS_DIR.glob("*.history.jsonl"),
+        key=lambda p: p.stat().st_mtime,
+    )
+    return files
+
+
+def cmd_list() -> None:
+    sessions = list_sessions()
+    if not sessions:
+        print("No sessions found in", CONVERSATIONS_DIR)
+        return
+    for p in sessions:
+        size_kb = p.stat().st_size // 1024
+        mtime = datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        print(f"  {p.stem[:36]}  {mtime}  {size_kb:>6} KB")
+
+
+def resolve_session(arg: Optional[str]) -> Path:
+    if arg is None:
+        sessions = list_sessions()
+        if not sessions:
+            sys.exit(f"No sessions found in {CONVERSATIONS_DIR}")
+        return sessions[-1]
+
+    p = Path(arg)
+    if p.exists():
+        return p
+
+    # UUID prefix match
+    sessions = list_sessions()
+    matches = [s for s in sessions if s.stem.startswith(arg)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        sys.exit(f"Ambiguous prefix '{arg}' matches {len(matches)} sessions. Be more specific.")
+    sys.exit(f"No session found matching '{arg}'")
+
+
+# ─── CLI ─────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Print a Cortex Code session as an ASCII timeline."
+    )
+    ap.add_argument("--list", action="store_true", help="List available sessions")
+    ap.add_argument("--session", metavar="ID|PATH", help="Session UUID prefix or file path")
+    ap.add_argument("--last", metavar="N", type=int, help="Show only the last N turns")
+    ap.add_argument("--output", metavar="FILE", help="Write output to a file instead of stdout")
+    ap.add_argument("--no-color", action="store_true", help="Disable ANSI color")
+    args = ap.parse_args()
+
+    if args.list:
+        cmd_list()
+        return
+
+    session_path = resolve_session(args.session)
+    print(f"Parsing: {session_path.name}", file=sys.stderr)
+
+    turns = parse_session(session_path, last_n=args.last)
+    total_tools = sum(len(t.tool_calls) for t in turns)
+    print(f"  {len(turns)} turns  ·  {total_tools} tool calls", file=sys.stderr)
+
+    use_color = not args.no_color and sys.stdout.isatty()
+
+    if args.output:
+        out_path = Path(args.output)
+        with open(out_path, "w") as f:
+            print_session(turns, session_path, color=False, out=f)
+        print(f"  Saved → {out_path}", file=sys.stderr)
+    else:
+        if args.output is None and not sys.stdout.isatty():
+            use_color = False
+        print_session(turns, session_path, color=use_color)
+
+
+if __name__ == "__main__":
+    main()
